@@ -64,4 +64,36 @@ class RepositoryTest {
         val backup=DataTransfer(repo).backup()
         assertEquals("OBSERVE_UNLOCKED",DataTransfer(repo).parse(backup).events.single().kind)
     }
+    @Test fun unlocksRequireAnEarlierLockAndRespectBootAndSequence() = runBlocking {
+        val transitions = listOf(
+            Triple(10L, 0, "UNLOCK"),
+            Triple(20L, 0, "OBSERVE_LOCKED"),
+            Triple(20L, 0, "UNLOCK"),
+            Triple(30L, 0, "LOCK"),
+            Triple(30L, 1, "UNLOCK"),
+            Triple(40L, 0, "LOCK"),
+            Triple(41L, 0, "OBSERVE_BOOT"),
+            Triple(42L, 0, "UNLOCK"),
+            Triple(50L, 0, "OBSERVE_LOCKED"),
+            Triple(51L, 0, "RESUME"),
+            Triple(52L, 0, "UNLOCK"),
+            Triple(53L, 0, "UNLOCK"),
+        )
+        repo.dao.putEvents(transitions.mapIndexed { index, (time, sequence, kind) ->
+            EventRow("event-$index", time, kind, "", "", 0, sequence)
+        })
+        assertEquals(listOf(30L, 52L), repo.snapshot().unlocks)
+    }
+
+    @Test fun reportRangeKeepsTheStartOfAnAwayPeriodAcrossHistory() {
+        val records = io.github.goooseby.tickmark.data.report.Records(spans = listOf(
+            SpanRow(10, 20, "IN_USE"), SpanRow(20, 30, "SCREEN_OFF"),
+            SpanRow(30, 40, "LOCKED"), SpanRow(40, 50, "IN_USE"),
+            SpanRow(60, 70, "LOCKED"), SpanRow(65, 75, "IN_USE"),
+        ))
+        for (from in 5L..80L) for (to in from..85L) {
+            val expected = io.github.goooseby.tickmark.engine.analytics.DeviceReportEngine.project(records.deviceSpans, from, to)
+            assertEquals(expected, records.deviceReport(from, to, now = to))
+        }
+    }
 }

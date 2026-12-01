@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.After
@@ -33,6 +35,7 @@ class SyncCoordinatorTest {
     private lateinit var transport: FakeTransport
     private lateinit var authenticator: FakeAuthenticator
     private lateinit var coordinator: SyncCoordinator
+    private lateinit var scheduled: Channel<Unit>
     private val day = LocalDate.now(ZoneOffset.UTC)
     private val start = day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
 
@@ -45,7 +48,10 @@ class SyncCoordinatorTest {
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         transport = FakeTransport()
         authenticator = FakeAuthenticator()
-        coordinator = SyncCoordinator(context, scope, repository, store, tokens, SyncIdentityStore(context), authenticator, transport, true)
+        scheduled = Channel(Channel.CONFLATED)
+        coordinator = SyncCoordinator(context, scope, repository, store, tokens, SyncIdentityStore(context), authenticator, transport, true) {
+            scheduled.send(Unit)
+        }
         runBlocking {
             repository.dao.putApps(listOf(AppRow("pkg", "App")))
             repository.dao.putSessions(listOf(SessionRow("session", "pkg", start, start + 1_000, false, false)))
@@ -58,6 +64,36 @@ class SyncCoordinatorTest {
         runBlocking { scope.coroutineContext[Job]?.cancelAndJoin() }
         tokens.clear("account-1")
         db.close()
+    }
+
+    @Test fun localCommitRequestsAnotherUploadWhilePreviousUploadIsRunning() = runBlocking {
+        activate()
+        coordinator.start()
+        withTimeout(5_000) { scheduled.receive() }
+        val newEnd = start + 750
+        transport.beforeNextPush = {
+            repository.dao.putSessions(listOf(SessionRow("session", "pkg", start, newEnd, false, false)))
+            withTimeout(5_000) { scheduled.receive() }
+        }
+        assertEquals(SyncRunResult.SUCCESS, coordinator.synchronize())
+        assertEquals(SyncRunResult.SUCCESS, coordinator.synchronize())
+        assertEquals(listOf(start + 1_000, newEnd), transport.uploads.map { it.shards.single().payload!!.appIntervals.single().endMs })
+    }
+
+    @Test fun rejectedDateDoesNotBlockOtherDatesInTheBatch() = runBlocking {
+        activate()
+        val original = store.currentAccount()!!
+        val previous = day.minusDays(1)
+        store.activate(original.copy(fromUtcDay = previous.toString()))
+        repository.dao.putSpans(listOf(SpanRow(start - 60_000, start - 50_000, "IN_USE")))
+        repository.dao.putCoverage(listOf(CoverageRow(start - 60_000, start - 50_000, 1)))
+        transport.rejectedDay = previous
+
+        assertEquals(SyncRunResult.CONFLICT, coordinator.synchronize())
+        assertEquals(setOf(previous, day), transport.uploads.first().shards.map { it.dayUtc }.toSet())
+        assertEquals(day, transport.uploads.last().shards.single().dayUtc)
+        assertTrue(store.pending(original).isEmpty())
+        assertEquals("conflict", db.syncDao().outbox(original.accountId, original.deviceId, previous.toString())?.status)
     }
 
     @Test fun responseLossRetriesSameRevisionAndPayloadWithoutDuplication() = runBlocking {
@@ -190,11 +226,16 @@ class SyncCoordinatorTest {
         var epochChecks = 0
         var loseNextResponse = false
         var conflict = false
+        var rejectedDay: LocalDate? = null
+        var beforeNextPush: (suspend () -> Unit)? = null
         var authFailureOnce = false
         var epochMismatchOnce = false
 
         override suspend fun push(accessToken: String, upload: SyncUpload): SyncPushResult {
             uploads += upload
+            val callback = beforeNextPush
+            beforeNextPush = null
+            callback?.invoke()
             if (epochMismatchOnce) {
                 epochMismatchOnce = false
                 throw SyncException(SyncErrorCode.EPOCH_MISMATCH)
@@ -204,6 +245,9 @@ class SyncCoordinatorTest {
                 throw SyncException(SyncErrorCode.AUTH_REQUIRED)
             }
             if (conflict) return SyncPushResult.Conflict(upload.shards.first().dayUtc, 99)
+            rejectedDay?.takeIf { date -> upload.shards.any { it.dayUtc == date } }?.let {
+                return SyncPushResult.Conflict(it, 99)
+            }
             if (loseNextResponse) {
                 loseNextResponse = false
                 throw SyncException(SyncErrorCode.NETWORK)

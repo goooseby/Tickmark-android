@@ -10,13 +10,28 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import io.github.goooseby.tickmark.data.*
+import io.github.goooseby.tickmark.data.report.Records
 import io.github.goooseby.tickmark.ui.Tickmark
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
 class TickViewModel(val repo: TickRepository) : ViewModel() {
-    val records = repo.records.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), io.github.goooseby.tickmark.data.report.Records())
-    fun sync() { viewModelScope.launch { repo.sync() } }
+    val records = repo.records.map<Records, Records?> { it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    private val _manualRefresh = MutableStateFlow(false)
+    val manualRefresh = _manualRefresh.asStateFlow()
+
+    fun sync(automatic: Boolean = false) {
+        if (!automatic && !_manualRefresh.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                records.filterNotNull().first()
+                repo.sync(automatic)
+            } finally {
+                if (!automatic) _manualRefresh.value = false
+            }
+        }
+    }
 }
 class MainActivity : ComponentActivity() {
     private val reportEntry = MutableStateFlow<ReportEntry?>(null)

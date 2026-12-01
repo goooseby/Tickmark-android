@@ -5,11 +5,11 @@ on:
       version:
         description: 'Version without v prefix, e.g. 0.2.0'
         required: true
-        default: '0.6.1'
+        default: '0.6.2'
       version_code:
         description: 'Strictly increasing Android versionCode'
         required: true
-        default: '8'
+        default: '9'
 permissions:
   contents: read
 concurrency:

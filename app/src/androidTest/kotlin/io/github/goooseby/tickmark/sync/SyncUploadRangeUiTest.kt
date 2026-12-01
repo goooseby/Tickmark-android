@@ -25,7 +25,9 @@ class SyncUploadRangeUiTest {
         val earlier = today.minusDays(1)
         val earlierLabel = earlier.format(DateTimeFormatter.ofPattern("yyyy年M月d日"))
         val todayLabel = "今天（${today.monthValue}月${today.dayOfMonth}日）"
-        val locale = InstrumentationRegistry.getInstrumentation().targetContext.resources.configuration.locales[0]
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val locale = context.resources.configuration.locales[0]
+        val previousMonth = context.getString(androidx.compose.material3.R.string.m3c_date_picker_switch_to_previous_month)
         val calendarLabel = DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, "yMMMMEEEEd"), locale)
         var submitted: LocalDate? = null
         compose.setContent {
@@ -42,14 +44,14 @@ class SyncUploadRangeUiTest {
         if (tomorrow.month == today.month) {
             compose.onNodeWithText(tomorrow.format(calendarLabel)).assertIsNotEnabled()
         }
-        if (earlier.month != today.month) compose.onNodeWithContentDescription("Previous month").performClick()
+        if (earlier.month != today.month) compose.onNodeWithContentDescription(previousMonth).performClick()
         compose.onNodeWithText(earlier.format(calendarLabel)).performClick()
         compose.onNodeWithText("取消").performClick()
         compose.onNodeWithText(todayLabel).assertExists()
         compose.runOnIdle { assertNull(submitted) }
 
         compose.onNodeWithText("更改").performClick()
-        if (earlier.month != today.month) compose.onNodeWithContentDescription("Previous month").performClick()
+        if (earlier.month != today.month) compose.onNodeWithContentDescription(previousMonth).performClick()
         compose.onNodeWithText(earlier.format(calendarLabel)).performClick()
         screenshot("calendar")
         compose.onNodeWithText("使用此日期").performClick()

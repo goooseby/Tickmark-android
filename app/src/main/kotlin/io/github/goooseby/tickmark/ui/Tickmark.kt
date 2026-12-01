@@ -60,6 +60,8 @@ import io.github.goooseby.tickmark.engine.model.unionDuration
 import io.github.goooseby.tickmark.engine.analytics.ReportEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.*
@@ -70,6 +72,8 @@ private data class ReportPage(val tab:Int,val settings:String?,val detail:String
     val depth:Int get()=if(settings?.startsWith("app:")==true) 2 else if(settings!=null || detail!=null) 1 else 0
     val routeKey:String get()=settings?.let{"settings:$it"} ?: detail?.let{"detail:$it"} ?: "tab:$tab"
 }
+
+private val EmptyRecords = Records()
 
 private val purposes = listOf("学习", "课程事务", "社交", "娱乐", "生活", "其他")
 fun duration(ms: Long): String {
@@ -88,7 +92,9 @@ internal fun dayStart(date: LocalDate) = date.atStartOfDay(ZoneId.systemDefault(
     val vm: TickViewModel = viewModel(factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T = TickViewModel(repo) as T
     })
-    val records by vm.records.collectAsStateWithLifecycle()
+    val localRecords by vm.records.collectAsStateWithLifecycle()
+    val records = localRecords ?: EmptyRecords
+    val manualRefresh by vm.manualRefresh.collectAsStateWithLifecycle()
     val syncing by repo.syncing.collectAsStateWithLifecycle()
     val error by repo.message.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -99,16 +105,14 @@ internal fun dayStart(date: LocalDate) = date.atStartOfDay(ZoneId.systemDefault(
     val lifecycle = LocalLifecycleOwner.current
     var access by remember { mutableStateOf(repo.hasAccess()) }
     DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) { access = repo.hasAccess(); vm.sync(); scope.launch { sync.synchronize() }; scope.launch { updates.check(automatic=true) } } }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) { access = repo.hasAccess(); vm.sync(automatic = true); scope.launch { updates.check(automatic=true) } } }
         lifecycle.lifecycle.addObserver(observer)
         onDispose { lifecycle.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(sync, lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                sync.synchronize()
-                delay(30_000)
-            }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.records.filterNotNull().first()
+            sync.requestSync()
         }
     }
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -160,6 +164,15 @@ internal fun dayStart(date: LocalDate) = date.atStartOfDay(ZoneId.systemDefault(
     val snack = remember { SnackbarHostState() }
     val transfer = remember { DataTransfer(repo) }
     val paused = records.config["paused"] == "true"
+    val importingHistory = syncing && localRecords != null && access && !paused && records.config["historyImported"] != "true"
+    val refreshPending = manualRefresh || importingHistory
+    val showRefreshProgress by produceState(false, refreshPending) {
+        value = false
+        if (refreshPending) {
+            delay(350)
+            value = true
+        }
+    }
     val staleBackgroundCapture = !paused && access && records.config["lastBackgroundCapture"]?.toLongOrNull()?.let { System.currentTimeMillis() - it > 12 * 3_600_000L } == true
     var preparingShare by remember{mutableStateOf(false)}
     fun task(block: suspend () -> Unit) { scope.launch { try { block() } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; snack.showSnackbar(e.message ?: "操作失败，原记录已保留") } } }
@@ -254,11 +267,11 @@ internal fun dayStart(date: LocalDate) = date.atStartOfDay(ZoneId.systemDefault(
                 if (settingsRoute!=null || detail != null) IconButton(onClick = { back() }) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回") }
             }, actions = {
                 if(tab in 0..1 && detail==null) {
-                    IconButton(onClick={shareReport(weekly)},enabled=!preparingShare) {
+                    IconButton(onClick={shareReport(weekly)},enabled=localRecords != null && !preparingShare) {
                         if(preparingShare) CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp) else Icon(Icons.Outlined.Share,"分享${if(weekly) "每周" else "每日"}概览")
                     }
                 }
-                if (tab in 0..1 && detail == null) IconButton(onClick = { vm.sync() }, enabled = !syncing) { Icon(Icons.Outlined.Refresh, "刷新") }
+                if (tab in 0..1 && detail == null) IconButton(onClick = { vm.sync() }, enabled = localRecords != null && !syncing && !manualRefresh) { Icon(Icons.Outlined.Refresh, "刷新") }
             }) },
             bottomBar = { if (settingsRoute==null && detail == null) NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                 listOf("今日", "回顾", "记录", "设置").forEachIndexed { i, label ->
@@ -277,17 +290,17 @@ internal fun dayStart(date: LocalDate) = date.atStartOfDay(ZoneId.systemDefault(
             } }, snackbarHost = { SnackbarHost(snack) }
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                if (syncing && journalEditor==null && tab in 0..1) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (error != null && tab!=2 && journalEditor==null) TextButton(onClick = { vm.sync() }, modifier = Modifier.fillMaxWidth()) { Text(error!!) }
-                if (!access && tab in 0..1 && journalEditor==null) {
+                if (refreshPending && showRefreshProgress && tab in 0..1) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (error != null && tab!=2) TextButton(onClick = { vm.sync() }, modifier = Modifier.fillMaxWidth()) { Text(error!!) }
+                if (localRecords != null && !access && tab in 0..1) {
                     if(records.sessions.isEmpty()) PermissionNotice { context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
                     else TextButton(onClick={ context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) },modifier=Modifier.fillMaxWidth()) { Text("采集已暂停 · 恢复访问权限") }
                 }
                 if (paused && tab in 0..1 && journalEditor==null) TextButton(onClick = { task { repo.setPaused(false); vm.sync() } }, modifier = Modifier.fillMaxWidth()) { Text("采集已暂停 · 点此继续") }
                 if (staleBackgroundCapture && tab in 0..1 && journalEditor==null) TextButton(onClick={ openSettings("capture") },modifier=Modifier.fillMaxWidth()) { Text("超过 12 小时没有后台补采 · 检查设置") }
-                AnimatedContent(
+                if (localRecords != null) AnimatedContent(
                     targetState=ReportPage(tab,settingsRoute,detail,date,reviewWeek,weekly,from,to,rangeStart!=null),
-                    contentKey={it.routeKey},modifier=Modifier.weight(1f).fillMaxWidth().pageEntry(Unit),
+                    contentKey={it.routeKey},modifier=Modifier.weight(1f).fillMaxWidth(),
                     transitionSpec={
                         val direction=if(targetState.depth<initialState.depth || targetState.depth==0 && targetState.tab<initialState.tab) -1 else 1
                         (fadeIn(tween(210,delayMillis=70))+slideInHorizontally(tween(280)){direction*it/24}) togetherWith
@@ -329,7 +342,7 @@ internal fun dayStart(date: LocalDate) = date.atStartOfDay(ZoneId.systemDefault(
                             listOf("日","周").forEachIndexed { index,label -> SegmentedButton(selected=page.reviewWeek==(index==1),onClick={ reviewWeek=index==1; rangeStart=null; rangeEnd=null },shape=SegmentedButtonDefaults.itemShape(index,2)) { Text(label) } }
                         }
                         DateRow(page.date, onPrevious = { dateString = page.date.minusDays(if(page.tab==1 && page.reviewWeek) 7 else 1).toString() }, onNext = { dateString = page.date.plusDays(if(page.tab==1 && page.reviewWeek) 7 else 1).coerceAtMost(LocalDate.now()).toString() }, onChoose = { showDate = true }, onToday = { dateString = LocalDate.now().toString() }, weekly=page.tab==1 && page.reviewWeek)
-                        Box(Modifier.weight(1f).fillMaxWidth().pageEntry(listOf(page.date,page.reviewWeek))) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
                         if (page.tab == 0) TodayReports(records, page.date, page.from, page.to, page.filtered,
                             onHour = { hour -> val z = ZoneId.systemDefault(); rangeStart = date.atTime(hour,0).atZone(z).toInstant().toEpochMilli(); rangeEnd = date.atTime(hour,0).plusHours(1).atZone(z).toInstant().toEpochMilli() },
                             onClearRange = { rangeStart = null; rangeEnd = null }, onRange = { showRange = true }, onDetail = { detail = "@range" },

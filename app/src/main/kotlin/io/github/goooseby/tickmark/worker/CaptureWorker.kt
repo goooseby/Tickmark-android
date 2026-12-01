@@ -10,8 +10,8 @@ class CaptureWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val app = applicationContext as TickmarkApp
         val repo = app.repository
         repo.sync()
-        app.sync.synchronize()
-        val active = repo.hasAccess() && repo.snapshot().config["paused"] != "true"
+        app.sync.requestSync()
+        val active = repo.hasAccess() && repo.dao.configValue("paused") != "true"
         val succeeded = active && repo.message.value == null
         if (succeeded) repo.setConfig("lastBackgroundCapture" to System.currentTimeMillis().toString())
         return if (succeeded || !active) Result.success() else Result.retry()

@@ -37,20 +37,40 @@ class TickRepository(val context: Context, val db: TickDatabase, private val cap
     private val mutex = Mutex()
     private val journalRevisions=mutableMapOf<String,Long>()
     val syncing = MutableStateFlow(false)
+    private var lastSuccessfulCaptureElapsed: Long? = null
     val message = MutableStateFlow<String?>(null)
     val records: Flow<Records> = db.invalidationTracker.createFlow(
         "sessions","spans","annotations","metadata","coverage","config","events","journal","system_summaries",emitInitialState=true
-    ).map { snapshot() }.distinctUntilChanged().flowOn(Dispatchers.IO)
-    val syncInputs: Flow<SyncProjectionInput> = db.invalidationTracker.createFlow(
+    ).map { snapshot() }.distinctUntilChanged()
+        .map { records ->
+            withContext(Dispatchers.Default) { records.apply { deviceSpans } }
+        }.flowOn(Dispatchers.IO)
+    val syncInvalidations: Flow<Set<String>> = db.invalidationTracker.createFlow(
         "sessions", "spans", "metadata", "coverage", emitInitialState = true
-    ).map { syncInput() }.flowOn(Dispatchers.IO)
+    )
 
     suspend fun snapshot(): Records = withContext(Dispatchers.IO) {
         db.withTransaction {
             Records(dao.allSessions(),dao.allSpans(),dao.allAnnotations(),dao.allApps(),dao.allCoverage(),
-                dao.allConfig().associate { it.key to it.value },dao.allUnlocks(),dao.allJournal(),dao.allSummaries())
+                dao.allConfig().associate { it.key to it.value },readUnlocks(),dao.allJournal(),dao.allSummaries())
         }
     }
+    private suspend fun readUnlocks(): List<Long> = buildList {
+        var previous: String? = null
+        var previousTime = Long.MIN_VALUE
+        var previousSequence = Int.MIN_VALUE
+        var lockedBeforeGroup = false
+        for (event in dao.lockTransitions()) {
+            if (event.time != previousTime || event.sequence != previousSequence) {
+                lockedBeforeGroup = previous == "LOCK" || previous == "OBSERVE_LOCKED"
+                previousTime = event.time
+                previousSequence = event.sequence
+            }
+            if (event.kind == "UNLOCK" && lockedBeforeGroup) add(event.time)
+            previous = event.kind
+        }
+    }
+
     suspend fun syncInput(): SyncProjectionInput = withContext(Dispatchers.IO) {
         db.withTransaction {
             val sessions = dao.allSessions()
@@ -87,14 +107,16 @@ class TickRepository(val context: Context, val db: TickDatabase, private val cap
         }
     }
 
-    suspend fun sync() = withContext(Dispatchers.IO) {
+    suspend fun sync(automatic: Boolean = false) = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!captureEnabled) return@withLock
+            if (automatic && lastSuccessfulCaptureElapsed?.let { SystemClock.elapsedRealtime() - it < 10_000 } == true) return@withLock
             syncing.value = true
             try {
                 val existing=dao.allApps().associateBy{it.pkg}
                 val refreshed=appMetadata(existing.keys,existing).filter{it!=existing[it.pkg]}
                 if(refreshed.isNotEmpty()) dao.putApps(refreshed)
+                val rules = existing + refreshed.associateBy { it.pkg }
                 if (!hasAccess()) return@withLock
                 check(context.getSystemService(UserManager::class.java).isUserUnlocked) { "解锁设备后再刷新" }
                 val config = dao.allConfig().associate { it.key to it.value }
@@ -110,7 +132,6 @@ class TickRepository(val context: Context, val db: TickDatabase, private val cap
                 val from=if(importHistory) floor else maxOf(floor,(config["lastSync"]?.toLongOrNull() ?: now)-30*60_000L)
                 val windows=if(importHistory) HistoryImport.windows(now,floor) else listOf(from to now)
                 val manager=context.getSystemService(UsageStatsManager::class.java)
-                val rules=dao.allApps().associateBy{it.pkg}
                 val rows=mutableListOf<EventRow>()
                 var sequence=0
                 for((start,end) in windows) {
@@ -175,6 +196,7 @@ class TickRepository(val context: Context, val db: TickDatabase, private val cap
                             dao.putConfig(listOf(ConfigRow("lastSummarySync",now.toString()),ConfigRow("historySummaryImported","true")))
                         }
                     }
+                    lastSuccessfulCaptureElapsed = SystemClock.elapsedRealtime()
                     message.value=null
                 } catch(e:Exception) {
                     if(e is kotlinx.coroutines.CancellationException) throw e
@@ -191,9 +213,20 @@ class TickRepository(val context: Context, val db: TickDatabase, private val cap
         val screenOnly = !context.getSystemService(KeyguardManager::class.java).isDeviceSecure && events.none { it.kind == EventKind.LOCK || it.kind == EventKind.UNLOCK }
         val result = SessionEngine.reconstruct(events, until, screenOnly)
         dao.putConfig(listOf(ConfigRow("screenOnly", screenOnly.toString())))
-        dao.deleteSessions(); dao.deleteSpans()
-        dao.putSessions(result.sessions.map { SessionRow("${it.packageName}:${it.start}:${it.inferred}", it.packageName, it.start, it.end, it.inferred, it.ongoing) })
-        dao.putSpans(result.deviceSpans.map { SpanRow(it.start, it.end, it.state.name) })
+        val sessions = result.sessions.associate {
+            val row = SessionRow("${it.packageName}:${it.start}:${it.inferred}", it.packageName, it.start, it.end, it.inferred, it.ongoing)
+            row.id to row
+        }
+        val spans = result.deviceSpans.associate { it.start to SpanRow(it.start, it.end, it.state.name) }
+        val previousSessions = dao.allSessions().associateBy { it.id }
+        val previousSpans = dao.allSpans().associateBy { it.start }
+        // Chunk removals to stay within SQLite's bind parameter limit.
+        (previousSessions.keys - sessions.keys).chunked(500).forEach { dao.deleteSessionsById(it) }
+        (previousSpans.keys - spans.keys).chunked(500).forEach { dao.deleteSpansByStart(it) }
+        val changedSessions = sessions.values.filter { it != previousSessions[it.id] }
+        val changedSpans = spans.values.filter { it != previousSpans[it.start] }
+        if (changedSessions.isNotEmpty()) dao.putSessions(changedSessions)
+        if (changedSpans.isNotEmpty()) dao.putSpans(changedSpans)
     }
     suspend fun annotate(row: AnnotationRow, replace: Boolean): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {

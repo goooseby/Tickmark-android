@@ -71,9 +71,13 @@ class WidgetRenderWorker(context:Context,params:WorkerParameters):CoroutineWorke
 class WidgetCaptureWorker(context:Context,params:WorkerParameters):CoroutineWorker(context,params) {
     override suspend fun doWork():Result {
         if(!WidgetCoordinator.updateSchedule(applicationContext)) return Result.success()
-        val repo=(applicationContext as TickmarkApp).repository
-        val disabled=!repo.hasAccess() || repo.snapshot().config["paused"]=="true"
-        if(!disabled) repo.sync()
+        val app = applicationContext as TickmarkApp
+        val repo = app.repository
+        val disabled=!repo.hasAccess() || repo.dao.configValue("paused")=="true"
+        if(!disabled) {
+            repo.sync()
+            app.sync.requestSync()
+        }
         if(!disabled && repo.message.value==null) repo.setConfig("lastBackgroundCapture" to System.currentTimeMillis().toString())
         WidgetCoordinator.publish(applicationContext)
         return if(disabled || repo.message.value==null) Result.success() else Result.retry()

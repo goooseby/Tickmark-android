@@ -21,6 +21,8 @@ data class ConfigRow(@PrimaryKey val key: String, val value: String)
 @Entity(tableName = "coverage")
 data class CoverageRow(@PrimaryKey val start: Long, val end: Long, val eventCount: Int)
 
+data class LockTransition(val time: Long, val sequence: Int, val kind: String)
+
 @Dao
 interface TickDao {
     @Query("SELECT * FROM system_summaries ORDER BY start") suspend fun allSummaries():List<SystemUsageSummary>
@@ -36,13 +38,14 @@ interface TickDao {
     @Query("SELECT * FROM config") fun config(): Flow<List<ConfigRow>>
     @Query("SELECT e.time FROM events e WHERE e.kind = 'UNLOCK' AND (SELECT p.kind FROM events p WHERE (p.time < e.time OR (p.time = e.time AND p.sequence < e.sequence)) AND p.kind IN ('LOCK','UNLOCK','STARTUP','SHUTDOWN','OBSERVE_LOCKED','OBSERVE_UNLOCKED') ORDER BY p.time DESC, p.sequence DESC LIMIT 1) IN ('LOCK','OBSERVE_LOCKED')")
     fun unlocks(): Flow<List<Long>>
-    @Query("SELECT e.time FROM events e WHERE e.kind = 'UNLOCK' AND (SELECT p.kind FROM events p WHERE (p.time < e.time OR (p.time = e.time AND p.sequence < e.sequence)) AND p.kind IN ('LOCK','UNLOCK','STARTUP','SHUTDOWN','OBSERVE_BOOT','OBSERVE_LOCKED','OBSERVE_UNLOCKED') ORDER BY p.time DESC, p.sequence DESC LIMIT 1) IN ('LOCK','OBSERVE_LOCKED')")
-    suspend fun allUnlocks(): List<Long>
+    @Query("SELECT time, sequence, kind FROM events WHERE kind IN ('LOCK','UNLOCK','STARTUP','SHUTDOWN','OBSERVE_BOOT','OBSERVE_LOCKED','OBSERVE_UNLOCKED') ORDER BY time, sequence")
+    suspend fun lockTransitions(): List<LockTransition>
     @Query("SELECT * FROM sessions ORDER BY start") suspend fun allSessions(): List<SessionRow>
     @Query("SELECT * FROM spans ORDER BY start") suspend fun allSpans(): List<SpanRow>
     @Query("SELECT * FROM annotations ORDER BY start") suspend fun allAnnotations(): List<AnnotationRow>
     @Query("SELECT * FROM metadata") suspend fun allApps(): List<AppRow>
     @Query("SELECT * FROM config") suspend fun allConfig(): List<ConfigRow>
+    @Query("SELECT value FROM config WHERE `key` = :key") suspend fun configValue(key: String): String?
     @Query("SELECT * FROM coverage ORDER BY start") suspend fun allCoverage(): List<CoverageRow>
     @Query("SELECT * FROM journal ORDER BY date DESC, updatedAt DESC") suspend fun allJournal():List<JournalRow>
     @Query("SELECT * FROM journal WHERE id=:id") suspend fun journal(id:String):JournalRow?
@@ -58,6 +61,8 @@ interface TickDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putCoverage(rows: List<CoverageRow>)
     @Query("DELETE FROM events WHERE time >= :from AND time < :to") suspend fun deleteEvents(from: Long, to: Long)
     @Query("DELETE FROM events WHERE time >= :from AND time < :to AND kind NOT LIKE 'OBSERVE_%'") suspend fun deleteSystemEvents(from: Long, to: Long)
+    @Query("DELETE FROM sessions WHERE id IN (:ids)") suspend fun deleteSessionsById(ids: List<String>)
+    @Query("DELETE FROM spans WHERE start IN (:starts)") suspend fun deleteSpansByStart(starts: List<Long>)
     @Query("DELETE FROM sessions") suspend fun deleteSessions()
     @Query("DELETE FROM spans") suspend fun deleteSpans()
     @Query("DELETE FROM annotations WHERE id = :id") suspend fun deleteAnnotation(id: String)

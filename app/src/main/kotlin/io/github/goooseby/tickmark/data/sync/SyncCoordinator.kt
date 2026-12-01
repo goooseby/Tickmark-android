@@ -2,12 +2,6 @@ package io.github.goooseby.tickmark.data.sync
 
 import android.content.Context
 import android.os.Build
-import androidx.work.BackoffPolicy
-import androidx.work.Constraints
-import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import io.github.goooseby.tickmark.data.TickRepository
 import io.github.goooseby.tickmark.engine.sync.SyncAuthChallenge
 import io.github.goooseby.tickmark.engine.sync.SyncAuthenticator
@@ -17,18 +11,17 @@ import io.github.goooseby.tickmark.engine.sync.SyncPushResult
 import io.github.goooseby.tickmark.engine.sync.SyncShard
 import io.github.goooseby.tickmark.engine.sync.SyncTransport
 import io.github.goooseby.tickmark.engine.sync.SyncUpload
-import io.github.goooseby.tickmark.worker.SyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -38,7 +31,6 @@ import kotlinx.coroutines.yield
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 
 enum class SyncRunResult { IDLE, SUCCESS, RETRY, CONFLICT, AUTH_REQUIRED, CONFIGURATION_REQUIRED, REVOKED }
 
@@ -55,9 +47,9 @@ data class SyncUiState(
     val devices: List<SyncDeviceRow> = emptyList(),
 )
 
-@OptIn(FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SyncCoordinator(
-    private val context: Context,
+    context: Context,
     private val scope: CoroutineScope,
     private val repository: TickRepository,
     private val store: SyncStore,
@@ -66,6 +58,7 @@ class SyncCoordinator(
     private val authenticator: SyncAuthenticator,
     private val transport: SyncTransport,
     private val configured: Boolean,
+    private val enqueueUpload: suspend () -> Unit = SyncUploadScheduler(context)::enqueue,
 ) {
     private val mutex = Mutex()
     private var started = false
@@ -93,20 +86,14 @@ class SyncCoordinator(
     val isConfigured: Boolean get() = configured
 
     fun start() {
-        if (started) return
+        if (started || !configured) return
         started = true
         scope.launch {
-            combine(store.account, repository.syncInputs) { account, _ -> account }.collectLatest { account ->
-                if (account?.status == "active") {
-                    delay(5_000)
-                    mutex.withLock {
-                        val latest = store.currentAccount()
-                        if (latest?.status == "active") {
-                            if (stage(latest, repository.syncInput())) scheduleImmediate()
-                        }
-                    }
-                }
-            }
+            store.account.map { it?.takeIf { account -> account.canUpload() }?.let { account -> account.accountId to account.deviceId } }
+                .distinctUntilChanged()
+                .flatMapLatest { if (it != null) repository.syncInvalidations else emptyFlow() }
+                .conflate()
+                .collect { requestSync() }
         }
     }
 
@@ -150,7 +137,7 @@ class SyncCoordinator(
         store.activate(account)
         previousInput = null
         previousAccountId = session.accountId
-        scheduleImmediate()
+        requestSync()
     } }
 
     suspend fun synchronize(): SyncRunResult = mutex.withLock { synchronizeLocked() }
@@ -161,6 +148,7 @@ class SyncCoordinator(
         while (true) {
             val account = store.currentAccount() ?: return SyncRunResult.IDLE
             if (account.status == "revoked") return SyncRunResult.REVOKED
+            if (account.status == "reauth_required") return SyncRunResult.AUTH_REQUIRED
             if (!configured) {
                 store.markError(account, SyncErrorCode.CONFIGURATION.name)
                 return SyncRunResult.CONFIGURATION_REQUIRED
@@ -173,8 +161,9 @@ class SyncCoordinator(
                     continue
                 }
                 stage(account, repository.syncInput())
+                var batchSize = 8
                 while (true) {
-                    val pending = store.pending(account, limit = 8)
+                    val pending = store.pending(account, limit = batchSize)
                     if (pending.isEmpty()) break
                     val shards = pending.map { row ->
                         SyncShard(
@@ -187,9 +176,19 @@ class SyncCoordinator(
                     when (val result = transport.push(token, SyncUpload(account.deviceId, account.epoch, shards))) {
                         SyncPushResult.Accepted -> pending.forEach { store.acknowledge(it) }
                         is SyncPushResult.Conflict, is SyncPushResult.Stale -> {
-                            pending.forEach { store.finishAttempt(it, "conflict", result.javaClass.simpleName) }
+                            val day = when (result) {
+                                is SyncPushResult.Conflict -> result.dayUtc
+                                is SyncPushResult.Stale -> result.dayUtc
+                                else -> null
+                            }
+                            val rejected = pending.filter { it.utcDay == day?.toString() }
+                            if (rejected.isEmpty() && pending.size > 1) {
+                                // Identify the failing shard when the server only gives a batch error.
+                                batchSize = 1
+                                continue
+                            }
+                            rejected.ifEmpty { pending }.forEach { store.finishAttempt(it, "conflict", result.javaClass.simpleName) }
                             store.markError(account, result.javaClass.simpleName)
-                            return SyncRunResult.CONFLICT
                         }
                     }
                 }
@@ -247,17 +246,17 @@ class SyncCoordinator(
         error("同步循环意外退出")
     }
 
-    suspend fun signOut(revoke: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun signOut(revoke: Boolean) = withContext(Dispatchers.IO) { mutex.withLock {
         val account = store.currentAccount()
         if (account != null && revoke) {
             val token = accessToken(account)
             authenticator.revoke(token, account.deviceId)
         }
         if (account != null) tokens.clear(account.accountId)
-        store.clear(account?.accountId ?: return@withContext)
+        store.clear(account?.accountId ?: return@withLock)
         previousInput = null
         previousAccountId = null
-    }
+    } }
 
     private suspend fun accessToken(account: SyncAccountRow): String {
         tokens.accessToken(account.accountId)?.let { return it }
@@ -268,7 +267,7 @@ class SyncCoordinator(
         return pair.accessToken
     }
 
-    private suspend fun stage(account: SyncAccountRow, input: SyncProjectionInput): Boolean {
+    private suspend fun stage(account: SyncAccountRow, input: SyncProjectionInput) {
         if (previousAccountId != account.accountId) {
             previousAccountId = account.accountId
             previousInput = null
@@ -287,22 +286,19 @@ class SyncCoordinator(
             }
         }.toMutableSet()
         days.add(todayUtc)
-        var staged = false
         days.filter { it >= from && (through == null || it <= through) }.sorted().forEachIndexed { index, day ->
             if (index % 50 == 0) yield()
-            if (store.stage(account, day, SyncProjector.project(input, day, cutoff))) staged = true
+            store.stage(account, day, SyncProjector.project(input, day, cutoff))
         }
         previousInput = input
-        return staged
     }
 
     private fun defaultDeviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() }?.take(80) ?: "Android"
 
-    private fun scheduleImmediate() {
-        val request = OneTimeWorkRequestBuilder<SyncWorker>()
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork("sync-immediate", ExistingWorkPolicy.KEEP, request)
+    private fun SyncAccountRow.canUpload() = status == "active" || status == "rebuilding"
+
+    suspend fun requestSync() {
+        if (!configured || store.currentAccount()?.canUpload() != true) return
+        enqueueUpload()
     }
 }
